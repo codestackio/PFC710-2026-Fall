@@ -216,33 +216,69 @@ Writing a program that keeps asking the queue for messages, all day long, is not
 
 Your handler never calls `receive_message` or `delete_message`.
 
-### The SQS Event
+![The sending program on your computer sends three readings to readings-queue. The Lambda trigger receives each message, runs your lambda_handler with it, and deletes it when the handler finishes. The handler's print output goes to CloudWatch logs. Only the handler is code you write; everything else is done by AWS.](media/sqs-trigger-overview.png)
 
-When a queue triggers a function, `event` holds the messages in a list named **`"Records"`**. Shortened, it looks like this:
+In §10.2 you wrote both sides yourself: one program sent, another received and deleted. Now you still write the sending program, but the receiving side is split in two: **AWS** does the receiving and deleting (orange), and **you** write only what happens to each message (blue).
 
-```json
-{
-  "Records": [
-    {
-      "messageId": "059f36b4-87a3-44ab-83d2-661975830a7d",
-      "receiptHandle": "AQEBwJnKyrHigUMZj6rYigCgxlaS3SLy0a...",
-      "body": "{\"city\": \"Toronto\", \"temperature\": 4}",
-      "eventSource": "aws:sqs",
-      "eventSourceARN": "arn:aws:sqs:us-east-1:123456789012:readings-queue",
-      "awsRegion": "us-east-1"
-    }
-  ]
-}
+### A First Consumer: Look at the Event
+
+Before writing a real consumer, look at what Lambda actually hands to your handler. The first version of the function does nothing but print its `event`.
+
+1. Create an event function named **`print-readings`** (**Create Event Function**, newest Python 3 runtime, `LabRole`, §9.2).
+2. In the browser code editor, replace the code in `lambda_function.py` with:
+
+   ```python
+   def lambda_handler(event, context):
+       print(event)
+   ```
+
+3. Click **Deploy** (§9.3, "Alternative: copy and paste"). A function this short does not need a PyCharm project or a zip.
+
+### Attaching the Queue
+
+1. On the function's page, click **Add trigger**.
+2. **Source:** **SQS**.
+3. **SQS queue:** `readings-queue`.
+4. Leave **Activate trigger** checked.
+5. Set **Batch size** to **1**, so that each run handles one message. That keeps the logs easy to read and means that a failure affects only one message.
+6. Click **Add**.
+
+Now, **on your computer**, run the `send_message` program from §10.2 again. It sends three messages and ends. Open **Monitor → View CloudWatch logs** for `print-readings` (§9.3). Within a few seconds there are three runs, one per message, and each one printed the `event` it was given. `print` writes the whole dictionary on one line; laid out over several lines, and shortened, one of them looks like this:
+
+```text
+{'Records': [
+    {'messageId': '059f36b4-87a3-44ab-83d2-661975830a7d',
+     'receiptHandle': 'AQEBwJnKyrHigUMZj6rYigCgxlaS3SLy0a...',
+     'body': '{"city": "Toronto", "temperature": 4}',
+     'attributes': {'ApproximateReceiveCount': '1', 'SentTimestamp': '1795000000000', ...},
+     'messageAttributes': {},
+     'md5OfBody': '...',
+     'eventSource': 'aws:sqs',
+     'eventSourceARN': 'arn:aws:sqs:us-east-1:123456789012:readings-queue',
+     'awsRegion': 'us-east-1'}
+]}
 ```
 
-- `event["Records"]` is a **list**, because Lambda can pass several messages in one run. Always **loop** over it.
-- **`record["body"]`** is the text the producer sent. It is a **string** holding JSON, so you still need `json.loads` to get the dictionary. The `\"` are escaped quotes: JSON text written inside another JSON string.
+Your ids and numbers will be different. Look at the queue's page as well: **0** messages available. The handler only printed, but it **finished normally**, so Lambda deleted each message.
+
+Your program did not call the function, and the function did not call your program. The queue connects them.
+
+### The SQS Event
+
+This is the real event, built by Lambda from your message. It is an ordinary Python dictionary:
+
+- `event["Records"]` is a **list**, because Lambda can pass several messages in one run. With batch size 1 it holds one record, but always **loop** over it.
+- **`record["body"]`** is exactly the text your producer sent. Look at the quotes: `'{"city": "Toronto", "temperature": 4}'` is a **string** holding JSON, not a dictionary, so you still need `json.loads` to get the dictionary back.
 - In the event the key is **`"body"`**, lower case. In `receive_message` (§10.2) it was `"Body"`. Both are AWS's names, and both must be spelled exactly.
 - `messageId`, `receiptHandle`, and `eventSource` are written in `camelCase` because that is how **AWS** names them (§6.4). Your own variables and attributes stay `snake_case`.
 
-### A First Consumer
+The message is wrapped twice: first by the producer, which turns a dictionary into a string, and then by Lambda, which puts that string into the event. Your handler unwraps it in the opposite order:
 
-Develop this consumer the way you did in §9.3. Create a PyCharm project named `print_readings` with this `lambda_function.py`:
+![Three steps. 1: the producer turns the dictionary {"city": "Toronto", "temperature": 4} into a string with json.dumps. 2: Lambda copies that string, unchanged, into the body of a record, inside the Records list, inside event. 3: the handler goes from event to its Records list, loops to get each record (a dict), takes the record's body (a str), calls json.loads to get the reading (a dict), and reads its city, which is "Toronto".](media/sqs-event-unwrapping.png)
+
+### Reading the Message
+
+Now that you know the shape of the event, replace the code in the editor with a handler that unwraps each message:
 
 ```python
 import json
@@ -254,49 +290,7 @@ def lambda_handler(event, context):
         print(f"{reading['city']}: {reading['temperature']} degrees")
 ```
 
-To test it, the payload must look like an SQS event: a dictionary with a `"Records"` list, where each record's `"body"` is a JSON **string**. A small helper function builds one, and `json.dumps` writes the body for you:
-
-```python
-"""Runs the print-readings handler on this computer with a test message."""
-
-import json
-
-from lambda_function import lambda_handler
-
-
-def make_event(body):
-    """Builds an event that looks like one SQS message with the given body."""
-    return {"Records": [{"messageId": "test-1", "body": body}]}
-
-
-def main():
-    reading = {"city": "Toronto", "temperature": 4}
-    lambda_handler(make_event(json.dumps(reading)), None)
-
-
-main()
-```
-
-Save it as `test_lambda.py` and run it:
-
-```text
-Toronto: 4 degrees
-```
-
-The handler returns nothing, so there is no response to print. That is fine: when a queue starts the function, there is no caller waiting for an answer.
-
-Now create an event function named **`print-readings`** (**Create Event Function**, newest Python 3 runtime, `LabRole`, §9.2), and package and upload `lambda_function.py` (§9.3, steps 4 and 5). You do not need a console test this time: the queue is the real test.
-
-### Attaching the Queue
-
-1. On the function's page, click **Add trigger**.
-2. **Source:** **SQS**.
-3. **SQS queue:** `readings-queue`.
-4. Leave **Activate trigger** checked.
-5. Set **Batch size** to **1**, so that each run handles one message. That keeps the logs easy to read and means that a failure affects only one message.
-6. Click **Add**.
-
-Now run the `send_message` program from §10.2 again, on your computer. It sends three messages and ends. Open **Monitor → View CloudWatch logs** for `print-readings` (§9.2); within a few seconds there are three runs:
+Click **Deploy**, run the `send_message` program on your computer again, and open the logs. The three new runs print:
 
 ```text
 Toronto: 4 degrees
@@ -304,7 +298,9 @@ Montreal: -2 degrees
 Vancouver: 9 degrees
 ```
 
-Your program did not call the function, and the function did not call your program. The queue connects them. And the queue's page shows **0** messages available: Lambda deleted each message after its run finished.
+The handler returns nothing. That is fine: when a queue starts the function, there is no caller waiting for an answer.
+
+> **Tip:** for a longer consumer, develop it in PyCharm and test it on your computer first, as in §9.3. The test passes the handler a dictionary with the same shape as the event you just saw. Project 2 gives you a `test_lambda.py` that does exactly that.
 
 ### When Something Goes Wrong
 
@@ -332,23 +328,18 @@ def lambda_handler(event, context):
 
 `json.loads` raises a `ValueError` (§9.1) and a missing field raises a `KeyError` (§8.1). Anything else — in a consumer that uses DynamoDB, an AWS error, for example — is not caught, so the run fails and the message comes back for another try. This is deliberately **not** `except Exception as e`: catching everything would also throw away the messages that a retry could have saved.
 
-Add two bad messages to `main` in `test_lambda.py`:
+![Flowchart. Lambda runs your handler with one message. Did the handler finish normally? Yes: Lambda deletes the message, and it never comes back. No, an exception escaped: Lambda keeps the message in the queue and tries again after 30 seconds, the visibility timeout. Examples: a good reading is printed and deleted; a bad message such as "this is not JSON" is caught by except ValueError, so the run finishes normally and the message is deleted, never retried; a temporary failure such as DynamoDB being down is not caught, so the run fails and the message is kept and tried again. Catching an exception counts as finishing normally.](media/handler-finish-or-retry.png)
 
-```python
-def main():
-    reading = {"city": "Toronto", "temperature": 4}
-    lambda_handler(make_event(json.dumps(reading)), None)
-    lambda_handler(make_event("this is not JSON"), None)
-    lambda_handler(make_event(json.dumps({"city": "Montreal"})), None)
-```
+The key question is only: **did the handler finish normally?** A caught exception counts as finishing normally, so a bad message is deleted. An exception that escapes means "try again later".
+
+Paste the new version into the editor and click **Deploy**. Then send two bad messages for real: open `readings-queue`, click **Send and receive messages**, type `this is not JSON` as the body, and click **Send message**. Then send a second message with the body `{"city": "Montreal"}`. The `print-readings` log shows:
 
 ```text
-Toronto: 4 degrees
 Skipping message that is not JSON: Expecting value: line 1 column 1 (char 0)
 Skipping reading with a missing field: 'temperature'
 ```
 
-Package and upload the new version. Then send a bad message for real: open `readings-queue`, click **Send and receive messages**, type `this is not JSON` as the body, and click **Send message**. The `print-readings` log shows the `Skipping message that is not JSON` line. The handler caught the `ValueError`, so the run **finished normally**, Lambda deleted the message, and it will not come back.
+In both runs the handler caught the exception, so the run **finished normally**, Lambda deleted the message, and it will not come back.
 
 > **Beyond this course:** real systems also give the queue a **dead-letter queue**, a second queue where SQS moves a message after it has failed a set number of times, so a person can look at it. And because SQS may, rarely, deliver the same message **twice**, careful consumers make sure that handling a message twice does no harm.
 
@@ -361,6 +352,8 @@ The real test of an event-driven system is what happens when the consumer is **n
 3. Open `readings-queue` in the SQS console: **Messages available** shows **3**. The messages are waiting, safe in the queue, and the `print-readings` log shows nothing new.
 4. Turn the trigger back on. Within seconds, Lambda runs for all three messages, the log shows the three readings, and the queue is empty again.
 
+![Two panels. Trigger off: the sending program sends three readings, they wait in readings-queue (Available: 3), and print-readings does not run. Nothing is lost, and the sending program does not notice. Trigger on: print-readings runs once per message, the logs show Toronto: 4, Montreal: -2, and Vancouver: 9, and the queue is empty (Available: 0).](media/trigger-off-on.png)
+
 This is the mailbox from §10.1: when the carrier has a day off, people keep mailing letters, and the letters wait in the box until the carrier comes back.
 
 ### ⚠️ Common Errors with SQS Triggers
@@ -369,6 +362,7 @@ This is the mailbox from §10.1: when the carrier has a day off, people keep mai
 | -------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
 | Messages are sent, but nothing appears in the function's logs                    | The trigger is missing or not active. Check **Configuration → Triggers**. Also check that the producer's `QUEUE_URL` is the URL of the queue the trigger uses. |
 | The queue keeps showing the same message, and the logs show the same error every 30 seconds | The handler raises an exception for that message, so Lambda keeps retrying it. Read the error in the logs and fix the code; for a bad message, catch the exception. |
+| The logs still show the output of your old code                                 | You edited the code in the browser but did not click **Deploy**. Nothing changes until you do.                           |
 | `"errorType": "KeyError"` with the name of an environment variable               | The variable is set in your run configuration but not in the function. The error happens when the function loads, before the handler runs. |
 | Adding the trigger fails with `... does not have permissions to call ReceiveMessage on SQS` | The function is not using `LabRole` (§9.2).                                                                    |
 | Adding the trigger fails because the queue's visibility timeout is less than the function's timeout | You raised the function's timeout. The queue's visibility timeout must be at least as long. Edit the queue and raise it. |
